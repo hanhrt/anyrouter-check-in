@@ -9,7 +9,10 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
+from urllib.parse import urlsplit
+
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from utils.debug import debug_print, is_debug_enabled
 from utils.popups import dismiss_popups, setup_popup_guard
@@ -46,6 +49,8 @@ SUBMIT_SELECTORS = (
 SESSION_COOKIE_NAME = 'session'
 USER_SELF_API_SUFFIX = '/api/user/self'
 CONSOLE_PATH = '/console'
+PROFILE_PATH = '/profile'
+DAILY_CHECK_IN_TITLE = re.compile(r'^(?:每日签到|Daily Check[- ]?in)$', re.I)
 DEFAULT_SCREENSHOT_DIR = 'checkin_screenshots'
 DEFAULT_TIMEOUT_MS = 60_000
 _pending_notify_screenshots: list[Path] = []
@@ -394,9 +399,9 @@ async def _parse_user_self_response(response) -> dict | None:
 
 
 async def is_logged_in(page: Page) -> bool:
-	"""快速判断：是否在 /console，或仍停留在登录页。"""
+	"""快速判断浏览器是否已进入登录后的页面。"""
 	url = page.url.lower()
-	if CONSOLE_PATH in url:
+	if CONSOLE_PATH in url or urlsplit(url).path.rstrip('/') == PROFILE_PATH:
 		return True
 	if '/login' in url or '/signin' in url or '/sign-in' in url:
 		return False
@@ -478,6 +483,64 @@ async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) ->
 
 async def wait_for_waf_ready(page: Page, timeout_ms: int = WAF_READY_TIMEOUT_MS) -> None:
 	await wait_for_site_ready(page, timeout_ms)
+
+
+async def click_profile_check_in(page: Page, timeout_ms: int) -> Literal['signed', 'already_signed']:
+	"""点击个人资料的每日签到按钮，并等待页面确认。"""
+	title = page.get_by_text(DAILY_CHECK_IN_TITLE)
+	action_name = re.compile(r'^(?:签到|立即签到|Check[- ]?in(?: now)?)$', re.I)
+	checked_text = re.compile(r'^(?:已签到|今日已签到|Checked in(?: today)?|Already checked in(?: today)?)$', re.I)
+	card = (
+		page.locator('[data-slot="card"], [data-card-hover], .semi-card, section, article, [role="region"]')
+		.filter(has=title)
+		.filter(has=page.get_by_role('button', name=action_name).or_(page.get_by_text(checked_text)))
+		.filter(visible=True)
+		.last
+	)
+	button = card.get_by_role('button', name=action_name)
+	checked = card.get_by_text(checked_text).filter(visible=True).first
+	try:
+		await button.or_(checked).first.wait_for(state='visible', timeout=timeout_ms)
+	except PlaywrightTimeoutError as exc:
+		raise RuntimeError('Daily Check-in button was not found on the profile page') from exc
+	if await checked.is_visible():
+		return 'already_signed'
+
+	await dismiss_popups(page)
+	if await checked.is_visible():
+		return 'already_signed'
+	try:
+		await button.click(timeout=timeout_ms)
+	except PlaywrightTimeoutError:
+		if await checked.is_visible():
+			return 'already_signed'
+		raise
+
+	success = page.get_by_text(re.compile(r'^(?:签到成功|Check[- ]?in successful)', re.I)).filter(visible=True).first
+	already_signed = (
+		page.get_by_text(re.compile(r'今天已经签到|already checked in today', re.I)).filter(visible=True).first
+	)
+	failure = page.get_by_text(re.compile(r'^(?:签到失败|Check[- ]?in failed)', re.I)).filter(visible=True).first
+	verification = (
+		page.get_by_role('dialog').filter(has_text=re.compile(r'安全验证|Security Check', re.I), visible=True).first
+	)
+	try:
+		await (
+			checked.or_(success)
+			.or_(already_signed)
+			.or_(failure)
+			.or_(verification)
+			.first.wait_for(state='visible', timeout=timeout_ms)
+		)
+	except PlaywrightTimeoutError as exc:
+		raise RuntimeError('The profile page did not confirm the check-in') from exc
+	if await already_signed.is_visible():
+		return 'already_signed'
+	if await checked.is_visible() or await success.is_visible():
+		return 'signed'
+	if await verification.is_visible():
+		raise RuntimeError('The site requires a security check to complete check-in')
+	raise RuntimeError(await failure.inner_text(timeout=timeout_ms))
 
 
 async def _first_visible_locator(page: Page, selectors: tuple[str, ...]) -> Locator | None:
@@ -757,7 +820,7 @@ async def submit_login_form(page: Page, timeout_ms: int) -> None:
 		await submit.click(force=True, timeout=action_timeout)
 	await _wait_for_optional_load_state(page, 'domcontentloaded', action_timeout)
 	await _wait_for_optional_load_state(page, 'networkidle', min(timeout_ms, 30_000))
-	await wait_for_logged_in(page, SESSION_WAIT_TIMEOUT_MS)
+	await wait_for_logged_in(page, min(timeout_ms, SESSION_WAIT_TIMEOUT_MS))
 
 
 async def login_with_email_form(

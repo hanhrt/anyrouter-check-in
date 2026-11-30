@@ -9,6 +9,8 @@ import json
 import os
 import sys
 from datetime import datetime
+from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 if hasattr(sys.stdout, 'reconfigure'):
 	sys.stdout.reconfigure(line_buffering=True)
@@ -20,7 +22,10 @@ from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
 from utils.browser import (
+	DAILY_CHECK_IN_TITLE,
+	PROFILE_PATH,
 	BrowserLoginResult,
+	click_profile_check_in,
 	has_session_cookie,
 	is_logged_in,
 	launch_login_context,
@@ -33,14 +38,19 @@ from utils.browser import (
 	verify_browser_login,
 	wait_for_waf_ready,
 )
-from utils.config import AccountConfig, AppConfig, load_accounts_config
+from utils.config import AccountConfig, AppConfig, ProviderConfig, load_accounts_config
 from utils.debug import debug_print, is_debug_enabled
 from utils.notify import notify
 from utils.proxy import get_playwright_proxy, get_proxy_server
 
+if TYPE_CHECKING:
+	from playwright.async_api import Response
+
 load_dotenv()
 
 BALANCE_HASH_FILE = 'balance_hash.txt'
+ANYROUTER_REFRESH_COOKIE = 'new_api_refresh'
+ANYROUTER_REFRESH_COOKIE_PATH = '/api/user/auth'
 
 
 def load_balance_hash():
@@ -234,6 +244,17 @@ async def login_with_credentials(
 		return None
 
 
+def format_user_info(user_data: dict) -> dict:
+	quota = round(user_data.get('quota', 0) / 500000, 2)
+	used_quota = round(user_data.get('used_quota', 0) / 500000, 2)
+	return {
+		'success': True,
+		'quota': quota,
+		'used_quota': used_quota,
+		'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
+	}
+
+
 def get_user_info(client, headers, user_info_url: str):
 	"""获取用户信息"""
 	try:
@@ -242,18 +263,127 @@ def get_user_info(client, headers, user_info_url: str):
 		if response.status_code == 200:
 			data = response.json()
 			if data.get('success'):
-				user_data = data.get('data', {})
-				quota = round(user_data.get('quota', 0) / 500000, 2)
-				used_quota = round(user_data.get('used_quota', 0) / 500000, 2)
-				return {
-					'success': True,
-					'quota': quota,
-					'used_quota': used_quota,
-					'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
-				}
+				return format_user_info(data.get('data', {}))
 		return {'success': False, 'error': f'Failed to get user info: HTTP {response.status_code}'}
 	except Exception as e:
 		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
+
+
+async def check_in_anyrouter(
+	account: AccountConfig, account_name: str, provider: ProviderConfig
+) -> tuple[bool, dict | None, dict | None]:
+	"""在同一浏览器会话中打开个人资料、登录并完成 AnyRouter 签到。"""
+	domain = provider.domain.rstrip('/')
+	origin = urlsplit(domain)
+	profile_url = f'{domain}{PROFILE_PATH}'
+	user_info_url = f'{domain}{provider.user_info_path}'
+	with_credentials = account.has_login_credentials()
+	identity = account.email if with_credentials else account.api_user
+	profile_key = hashlib.sha256(f'{domain}\n{with_credentials}\n{identity or account_name}'.encode()).hexdigest()[:16]
+	settings = load_browser_login_settings(profile_key, account.provider, persist_profile=provider.persist_profile)
+	timeout_ms = settings.wait_timeout_ms
+	login_paths = {provider.login_path.rstrip('/'), '/sign-in', '/signin'}
+	context = None
+	page = None
+	user_info_before = None
+	user_info = None
+	user_info_ready = asyncio.Event()
+
+	async def collect_user_info(response: 'Response') -> None:
+		nonlocal user_info
+		if response.url.split('?', 1)[0] != user_info_url or response.request.method != 'GET' or not response.ok:
+			return
+		try:
+			payload = await response.json()
+			data = payload.get('data') if isinstance(payload, dict) and payload.get('success') is True else None
+			if isinstance(data, dict) and {'quota', 'used_quota'} <= data.keys():
+				user_info = format_user_info(data)
+				user_info_ready.set()
+		except Exception as exc:
+			debug_print(f'[WARN] {account_name}: Could not read browser balance: {exc}')
+
+	async def wait_for_user_info() -> dict | None:
+		try:
+			await asyncio.wait_for(user_info_ready.wait(), timeout=min(timeout_ms / 1000, 5))
+		except TimeoutError:
+			print(f'[WARN] {account_name}: Balance was unavailable on the profile page')
+		return user_info
+
+	try:
+		context = await launch_login_context(settings, use_proxy=provider.use_proxy)
+		cookies = parse_cookies(account.cookies) if not with_credentials else {}
+		if cookies:
+			saved_cookies = await context.cookies([profile_url, f'{domain}{ANYROUTER_REFRESH_COOKIE_PATH}/refresh'])
+			session_cookie = ANYROUTER_REFRESH_COOKIE if ANYROUTER_REFRESH_COOKIE in cookies else 'session'
+			if not any(cookie['name'] == session_cookie for cookie in saved_cookies):
+				await context.add_cookies(
+					[
+						{
+							'name': name,
+							'value': value,
+							'domain': origin.hostname or '',
+							'path': ANYROUTER_REFRESH_COOKIE_PATH if name == ANYROUTER_REFRESH_COOKIE else '/',
+							'secure': origin.scheme == 'https',
+							'httpOnly': name == ANYROUTER_REFRESH_COOKIE,
+						}
+						for name, value in cookies.items()
+					]
+				)
+
+		page = await context.new_page()
+		page.on('response', collect_user_info)
+		print(f'[PROCESSING] {account_name}: Opening profile page {profile_url}')
+		await page.goto(profile_url, wait_until='domcontentloaded', timeout=timeout_ms)
+		title = page.get_by_text(DAILY_CHECK_IN_TITLE).filter(visible=True)
+		login_form = page.locator('input[name="username"], input[type="password"]').filter(visible=True)
+		await title.or_(login_form).first.wait_for(state='visible', timeout=timeout_ms)
+		current_url = urlsplit(page.url)
+		if (current_url.scheme, current_url.netloc) != (origin.scheme, origin.netloc):
+			raise RuntimeError('The profile page redirected outside the configured provider')
+		if current_url.path.rstrip('/') in login_paths:
+			if not account.email or not account.password:
+				raise RuntimeError('Session expired. Configure email/password or refresh the AnyRouter cookies')
+			print(f'[AUTH] {account_name}: Logging in with email/password')
+			await login_with_email_form(
+				page, account.email, account.password, timeout_ms, provider=account.provider, account_name=account_name
+			)
+			if urlsplit(page.url).path.rstrip('/') in login_paths:
+				raise RuntimeError('Email/password login did not finish')
+			if page.url.split('?', 1)[0].rstrip('/') != profile_url:
+				await page.goto(profile_url, wait_until='domcontentloaded', timeout=timeout_ms)
+			await title.first.wait_for(state='visible', timeout=timeout_ms)
+
+		if page.url.split('?', 1)[0].rstrip('/') != profile_url:
+			raise RuntimeError('AnyRouter did not open the profile page')
+		user_info_before = await wait_for_user_info()
+		if user_info_before:
+			print(user_info_before['display'])
+		outcome = await click_profile_check_in(page, timeout_ms)
+		if outcome == 'already_signed':
+			print(f'[SUCCESS] {account_name}: Already checked in today')
+			return True, user_info_before, user_info_before
+
+		print(f'[SUCCESS] {account_name}: Check-in confirmed by the profile page')
+		user_info = None
+		user_info_ready.clear()
+		try:
+			await page.reload(wait_until='domcontentloaded', timeout=timeout_ms)
+			user_info_after = await wait_for_user_info()
+		except Exception as exc:
+			print(f'[WARN] {account_name}: Could not refresh the balance after check-in: {exc}')
+			user_info_after = None
+		return True, user_info_before, user_info_after
+	except Exception as exc:
+		print(f'[FAILED] {account_name}: Browser check-in failed: {exc}')
+		if page is not None:
+			await save_login_screenshot(page, account.provider, account_name, 'profile-check-in-error')
+		return False, user_info_before, None
+	finally:
+		if context is not None:
+			try:
+				await context.close()
+			except Exception as exc:
+				debug_print(f'[WARN] {account_name}: Could not close the check-in browser: {exc}')
 
 
 async def prepare_cookies(account_name: str, provider_config, user_cookies: dict) -> dict | None:
@@ -361,6 +491,8 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		return False, None, None
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
+	if account.provider == 'anyrouter':
+		return await check_in_anyrouter(account, account_name, provider_config)
 
 	# 邮箱密码优先
 	all_cookies = None
