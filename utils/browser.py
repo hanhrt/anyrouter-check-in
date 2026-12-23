@@ -814,13 +814,51 @@ async def submit_login_form(page: Page, timeout_ms: int) -> None:
 				continue
 	if not submit:
 		raise TimeoutError(f'Cannot find submit button: {SUBMIT_SELECTORS}')
+	login_error: dict[str, str | int] | None = None
+
+	async def _capture_login_error(response) -> None:
+		nonlocal login_error
+		if response.request.method != 'POST' or '/login' not in response.url.lower():
+			return
+		if response.status < 400:
+			return
+		detail = ''
+		try:
+			payload = await response.json()
+			if isinstance(payload, dict):
+				code = payload.get('code') or ''
+				msg = payload.get('message') or ''
+				detail = f'{code}: {msg}'.strip(': ')
+		except Exception:
+			try:
+				detail = (await response.text())[:200]
+			except Exception:
+				detail = ''
+		login_error = {'status': response.status, 'detail': detail}
+
+	page.on('response', _capture_login_error)
 	try:
-		await submit.click(timeout=action_timeout)
-	except Exception:
-		await submit.click(force=True, timeout=action_timeout)
-	await _wait_for_optional_load_state(page, 'domcontentloaded', action_timeout)
-	await _wait_for_optional_load_state(page, 'networkidle', min(timeout_ms, 30_000))
-	await wait_for_logged_in(page, min(timeout_ms, SESSION_WAIT_TIMEOUT_MS))
+		try:
+			await submit.click(timeout=action_timeout)
+		except Exception:
+			await submit.click(force=True, timeout=action_timeout)
+		await _wait_for_optional_load_state(page, 'domcontentloaded', action_timeout)
+		if login_error is not None:
+			raise RuntimeError(
+				f'Login request failed (HTTP {login_error["status"]}): {login_error["detail"] or "Unknown error"}'
+			)
+		await _wait_for_optional_load_state(page, 'networkidle', min(timeout_ms, 30_000))
+		if login_error is not None:
+			raise RuntimeError(
+				f'Login request failed (HTTP {login_error["status"]}): {login_error["detail"] or "Unknown error"}'
+			)
+		await wait_for_logged_in(page, min(timeout_ms, SESSION_WAIT_TIMEOUT_MS))
+		if login_error is not None:
+			raise RuntimeError(
+				f'Login request failed (HTTP {login_error["status"]}): {login_error["detail"] or "Unknown error"}'
+			)
+	finally:
+		page.remove_listener('response', _capture_login_error)
 
 
 async def login_with_email_form(
