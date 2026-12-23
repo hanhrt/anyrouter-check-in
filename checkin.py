@@ -269,6 +269,40 @@ def get_user_info(client, headers, user_info_url: str):
 		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
 
 
+async def logout_anyrouter_session(page, account_name: str) -> None:
+	"""签到完成后主动登出 AnyRouter 会话，释放服务端活跃会话配额。"""
+	logout_path = f'{ANYROUTER_REFRESH_COOKIE_PATH}/logout'
+	fallback_logout_path = '/api/user/logout'
+	try:
+		result = await page.evaluate(
+			"""async ({ logoutPath, fallbackPath }) => {
+				const tryFetch = async (url, method) => {
+					const resp = await fetch(url, { method, credentials: 'include' });
+					const text = await resp.text().catch(() => '');
+					return { url, method, status: resp.status, ok: resp.ok, body: text.slice(0, 200) };
+				};
+				const primary = await tryFetch(logoutPath, 'POST');
+				if (primary.ok || (primary.status !== 404 && primary.status !== 405)) {
+					return primary;
+				}
+				return await tryFetch(fallbackPath, 'GET');
+			}""",
+			{'logoutPath': logout_path, 'fallbackPath': fallback_logout_path},
+		)
+		if result.get('ok'):
+			print(
+				f'[AUTH] {account_name}: Logged out session '
+				f'({result.get("method")} {result.get("url")} -> {result.get("status")})'
+			)
+		else:
+			print(
+				f'[WARN] {account_name}: Logout request returned {result.get("status")} '
+				f'({result.get("method")} {result.get("url")}): {result.get("body")}'
+			)
+	except Exception as exc:
+		print(f'[WARN] {account_name}: Failed to log out session: {exc}')
+
+
 async def check_in_anyrouter(
 	account: AccountConfig, account_name: str, provider: ProviderConfig
 ) -> tuple[bool, dict | None, dict | None]:
@@ -285,6 +319,7 @@ async def check_in_anyrouter(
 	login_paths = {provider.login_path.rstrip('/'), '/sign-in', '/signin'}
 	context = None
 	page = None
+	authenticated = False
 	user_info_before = None
 	user_info = None
 	user_info_ready = asyncio.Event()
@@ -349,12 +384,14 @@ async def check_in_anyrouter(
 			)
 			if urlsplit(page.url).path.rstrip('/') in login_paths:
 				raise RuntimeError('Email/password login did not finish')
+			authenticated = True
 			if page.url.split('?', 1)[0].rstrip('/') != profile_url:
 				await page.goto(profile_url, wait_until='domcontentloaded', timeout=timeout_ms)
 			await title.first.wait_for(state='visible', timeout=timeout_ms)
 
 		if page.url.split('?', 1)[0].rstrip('/') != profile_url:
 			raise RuntimeError('AnyRouter did not open the profile page')
+		authenticated = True
 		user_info_before = await wait_for_user_info()
 		if user_info_before:
 			print(user_info_before['display'])
@@ -379,6 +416,8 @@ async def check_in_anyrouter(
 			await save_login_screenshot(page, account.provider, account_name, 'profile-check-in-error')
 		return False, user_info_before, None
 	finally:
+		if page is not None and authenticated and with_credentials:
+			await logout_anyrouter_session(page, account_name)
 		if context is not None:
 			try:
 				await context.close()
